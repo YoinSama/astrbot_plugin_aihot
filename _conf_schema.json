@@ -5,6 +5,12 @@
     "default": 10,
     "hint": "单条回复中最多展示的动态条数"
   },
+  "merge_forward_enable": {
+    "description": "使用 OneBot v11 合并转发发送查询和通知内容",
+    "type": "bool",
+    "default": false,
+    "hint": "仅在 aiocqhttp（OneBot v11）生效；其他平台或缺少发送者信息时保持普通文字"
+  },
   "push_enable": {
     "description": "启用实验性每日定时推送；必须先在目标会话执行 /aihot push on",
     "type": "bool",

@@ -28,10 +28,13 @@ from .formatter import (
     format_latest_codex_reset,
     format_story,
 )
+from .forward import build_forward_nodes
 from .reset_monitor import ResetMonitor
 
 PUSH_JOB_ID = "aihot_daily_push"
 PUSH_TARGET_KV = "aihot_push_target"
+PUSH_FORWARD_META_KV = "aihot_push_forward_meta"
+RESET_FORWARD_META_KV = "aihot_reset_forward_meta"
 DEFAULT_PUSH_TIME = "08:00"
 DEFAULT_PUSH_TZ = "Asia/Shanghai"
 
@@ -161,6 +164,10 @@ class AihotPlugin(Star):
                 return event.plain_result("开启推送失败：无法访问定时调度器。")
             self._push_target = target
             await self.put_kv_data(PUSH_TARGET_KV, target)
+            self._push_forward_meta = self._onebot_forward_meta(event)
+            await self._store_forward_meta(
+                PUSH_FORWARD_META_KV, self._push_forward_meta
+            )
             self.config["push_enable"] = True
             await self._save_config()
             hh, mm, tz = self._push_schedule()
@@ -171,6 +178,8 @@ class AihotPlugin(Star):
             return event.plain_result("关闭推送失败：定时任务仍保留，未修改配置。")
         self._push_target = None
         await self.delete_kv_data(PUSH_TARGET_KV)
+        self._push_forward_meta = None
+        await self.delete_kv_data(PUSH_FORWARD_META_KV)
         self.config["push_enable"] = False
         await self._save_config()
         return event.plain_result("已关闭 AI HOT 每日推送。")
@@ -203,11 +212,16 @@ class AihotPlugin(Star):
         try:
             if action == "off":
                 await self._reset_monitor.disable()
+                self._reset_forward_meta = None
+                await self.delete_kv_data(RESET_FORWARD_META_KV)
                 return event.plain_result("已关闭 AI HOT 重置监控。")
             target = str(getattr(event, "unified_msg_origin", "") or "").strip()
             if not target:
                 return event.plain_result("开启失败：当前会话没有可保存的目标。")
+            forward_meta = self._onebot_forward_meta(event)
             await self._reset_monitor.enable(target)
+            self._reset_forward_meta = forward_meta
+            await self._store_forward_meta(RESET_FORWARD_META_KV, forward_meta)
         except AihotError as exc:
             return event.plain_result(self._error_text(exc))
         except Exception as exc:  # noqa: BLE001
@@ -224,6 +238,8 @@ class AihotPlugin(Star):
         self._client = AihotClient(logger=self.logger)
         self._reset_monitor = self._make_reset_monitor()
         self._push_target: str | None = None
+        self._push_forward_meta: dict[str, str] | None = None
+        self._reset_forward_meta: dict[str, str] | None = None
         self._push_job_id: str | None = None
 
     async def initialize(self) -> None:
@@ -233,8 +249,14 @@ class AihotPlugin(Star):
         await self._client.close()
         self._client = AihotClient(logger=self.logger)
         self._reset_monitor = self._make_reset_monitor()
+        self._reset_forward_meta = self._valid_forward_meta(
+            await self.get_kv_data(RESET_FORWARD_META_KV, None)
+        )
         await self._reset_monitor.restore()
         self._push_target = await self.get_kv_data(PUSH_TARGET_KV, None)
+        self._push_forward_meta = self._valid_forward_meta(
+            await self.get_kv_data(PUSH_FORWARD_META_KV, None)
+        )
         if not self.config.get("push_enable", False):
             return
         if not self._push_target:
@@ -266,7 +288,72 @@ class AihotPlugin(Star):
         )
 
     async def _send_reset_notification(self, target: str, text: str) -> bool:
-        return await self.context.send_message(target, MessageChain().message(text))
+        return await self._send_content(target, text, self._reset_forward_meta)
+
+    @staticmethod
+    def _onebot_forward_meta(event: AstrMessageEvent) -> dict[str, str] | None:
+        """Capture the public OneBot identity needed by future active sends."""
+
+        get_platform = getattr(event, "get_platform_name", None)
+        platform = get_platform() if callable(get_platform) else ""
+        if platform != "aiocqhttp":
+            return None
+        message_obj = getattr(event, "message_obj", None)
+        self_id = str(getattr(message_obj, "self_id", "") or "").strip()
+        if not self_id:
+            return None
+        return {"platform": "aiocqhttp", "self_id": self_id}
+
+    @staticmethod
+    def _valid_forward_meta(value) -> dict[str, str] | None:
+        if not isinstance(value, dict) or value.get("platform") != "aiocqhttp":
+            return None
+        self_id = str(value.get("self_id") or "").strip()
+        if not self_id:
+            return None
+        return {"platform": "aiocqhttp", "self_id": self_id}
+
+    async def _store_forward_meta(self, key: str, value: dict[str, str] | None) -> None:
+        if value is None:
+            await self.delete_kv_data(key)
+        else:
+            await self.put_kv_data(key, value)
+
+    def _merge_forward_enabled(self) -> bool:
+        return self.config.get("merge_forward_enable", False) is True
+
+    async def _send_content(
+        self, target: str, text: str, forward_meta: dict[str, str] | None
+    ):
+        """Send active content with an explicit plain-text fallback."""
+
+        plain_chain = MessageChain().message(text)
+        outgoing = plain_chain
+        meta = self._valid_forward_meta(forward_meta)
+        if self._merge_forward_enabled() and meta:
+            try:
+                outgoing = MessageChain(
+                    [build_forward_nodes(text, uin=meta["self_id"])]
+                )
+            except Exception as exc:  # noqa: BLE001 - delivery must remain available
+                self.logger.warning("AI HOT forward construction failed: %s", exc)
+        try:
+            delivered = await self.context.send_message(target, outgoing)
+        except Exception:
+            if outgoing is plain_chain:
+                raise
+            self.logger.warning(
+                "AI HOT OneBot forward delivery failed for %s; using plain text.",
+                target,
+            )
+            return await self.context.send_message(target, plain_chain)
+        if delivered is False and outgoing is not plain_chain:
+            self.logger.warning(
+                "AI HOT OneBot forward was not accepted for %s; using plain text.",
+                target,
+            )
+            return await self.context.send_message(target, plain_chain)
+        return delivered
 
     # ----------------------------------------------------------------- push
 
@@ -356,7 +443,9 @@ class AihotPlugin(Star):
             self.logger.warning("AI HOT push: nothing to send, skipped.")
             return
         try:
-            await self.context.send_message(target, chain)
+            await self._send_content(
+                target, chain.get_plain_text(), self._push_forward_meta
+            )
         except Exception as exc:  # noqa: BLE001 - never break scheduler loop
             self.logger.error("AI HOT push to %s failed: %s", target, exc)
 
@@ -388,7 +477,13 @@ class AihotPlugin(Star):
             return event.plain_result(f"参数有误：{exc}")
         except AihotError as exc:
             return event.plain_result(self._error_text(exc))
-        return event.plain_result(formatter(data))
+        text = formatter(data)
+        forward_meta = self._onebot_forward_meta(event)
+        if self._merge_forward_enabled() and forward_meta:
+            return event.chain_result(
+                [build_forward_nodes(text, uin=forward_meta["self_id"])]
+            )
+        return event.plain_result(text)
 
     async def _save_config(self) -> None:
         save = getattr(self.config, "save_config_async", None)

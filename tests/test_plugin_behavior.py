@@ -60,11 +60,14 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         plugin = self.AihotPlugin(Context(), {})
 
         saved_targets = []
+        deleted = []
 
         async def save_target(key, value):
-            saved_targets.append(value)
+            if key == "aihot_push_target":
+                saved_targets.append(value)
 
         plugin.put_kv_data = save_target
+        plugin.delete_kv_data = lambda key: _record(deleted, key)
         first_result = await plugin._aihot_push(Event("first"), "on")
         second_result = await plugin._aihot_push(Event("second"), "on")
         self.assertIn("已开启", first_result)
@@ -108,7 +111,9 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
 
         plugin = self.AihotPlugin(Context(), {})
         saved_targets = []
+        deleted = []
         plugin.put_kv_data = lambda key, value: _record(saved_targets, value)
+        plugin.delete_kv_data = lambda key: _record(deleted, key)
         await plugin._aihot_push(Event("first"), "on")
         result = await plugin._aihot_push(Event("second"), "on")
         self.assertIn("失败", result)
@@ -142,6 +147,7 @@ class PluginPushBehaviorTests(unittest.IsolatedAsyncioTestCase):
         plugin.put_kv_data = lambda key, value: _record(saved, value)
         plugin.delete_kv_data = lambda key: _record(deleted, key)
         await plugin._aihot_push(Event(), "on")
+        deleted.clear()
         result = await plugin._aihot_push(Event(), "off")
         self.assertIn("失败", result)
         self.assertTrue(plugin.config.get("push_enable"))
@@ -167,6 +173,105 @@ async def _return_none():
 
 async def _record(collection, value):
     collection.append(value)
+
+
+@unittest.skipUnless(ASTRBOT_AVAILABLE, "AstrBot is supplied by the host process")
+class OneBotForwardBehaviorTests(unittest.IsolatedAsyncioTestCase):
+    async def asyncSetUp(self) -> None:
+        from types import SimpleNamespace
+        from unittest.mock import AsyncMock
+
+        from astrbot.api.message_components import Nodes
+
+        from astrbot_plugin_aihot.main import AihotPlugin
+
+        self.Nodes = Nodes
+        self.AsyncMock = AsyncMock
+        self.SimpleNamespace = SimpleNamespace
+        self.sent = []
+        self.fail_forward = False
+
+        class Context:
+            cron_manager = None
+
+            async def send_message(_self, target, chain):
+                self.sent.append((target, chain))
+                if self.fail_forward and any(
+                    isinstance(segment, self.Nodes) for segment in chain.chain
+                ):
+                    raise RuntimeError("forward unavailable")
+                return True
+
+        self.plugin = AihotPlugin(Context(), {"merge_forward_enable": True})
+
+    async def asyncTearDown(self) -> None:
+        await self.plugin._reset_monitor.close()
+        await self.plugin._client.close()
+
+    def event(self, platform="aiocqhttp"):
+        return self.SimpleNamespace(
+            message_obj=self.SimpleNamespace(self_id="10001"),
+            get_platform_name=lambda: platform,
+            plain_result=lambda text: ("plain", text),
+            chain_result=lambda chain: ("chain", chain),
+        )
+
+    async def test_query_uses_nodes_only_for_onebot(self) -> None:
+        async def load():
+            return {}
+
+        result = await self.plugin._run(
+            self.event(), load, lambda data: "first\nsecond"
+        )
+        self.assertEqual(result[0], "chain")
+        forwarded = result[1][0]
+        self.assertIsInstance(forwarded, self.Nodes)
+        self.assertEqual(len(forwarded.nodes), 1)
+        self.assertEqual(forwarded.nodes[0].uin, "10001")
+        self.assertEqual(forwarded.nodes[0].content[0].text, "first\nsecond")
+
+        result = await self.plugin._run(
+            self.event("qq_official"), load, lambda data: "plain text"
+        )
+        self.assertEqual(result, ("plain", "plain text"))
+
+    async def test_active_forward_falls_back_to_plain_text(self) -> None:
+        self.fail_forward = True
+        delivered = await self.plugin._send_content(
+            "target",
+            "first\nsecond",
+            {"platform": "aiocqhttp", "self_id": "10001"},
+        )
+        self.assertTrue(delivered)
+        self.assertEqual(len(self.sent), 2)
+        self.assertIsInstance(self.sent[0][1].chain[0], self.Nodes)
+        self.assertEqual(self.sent[1][1].get_plain_text(), "first\nsecond")
+
+    async def test_active_send_without_identity_stays_plain(self) -> None:
+        await self.plugin._send_content("target", "plain text", None)
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][1].get_plain_text(), "plain text")
+
+    async def test_push_on_saves_onebot_forward_identity(self) -> None:
+        stored = {}
+
+        async def save(key, value):
+            stored[key] = value
+
+        async def delete(key):
+            stored.pop(key, None)
+
+        self.plugin._schedule_push = self.AsyncMock(return_value=True)
+        self.plugin.put_kv_data = save
+        self.plugin.delete_kv_data = delete
+        event = self.event()
+        event.unified_msg_origin = "onebot-target"
+        result = await self.plugin._aihot_push(event, "on")
+        self.assertIn("已开启", result[1])
+        self.assertEqual(
+            stored["aihot_push_forward_meta"],
+            {"platform": "aiocqhttp", "self_id": "10001"},
+        )
 
 
 @unittest.skipUnless(ASTRBOT_AVAILABLE, "AstrBot is supplied by the host process")

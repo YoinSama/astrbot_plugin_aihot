@@ -28,7 +28,7 @@ jobs:
       - name: Check lockfile
         run: uv lock --check
       - name: Run behavior tests
-        run: uv run python -m unittest tests.test_client tests.test_formatter tests.test_release_guard tests.test_workflow_config -v
+        run: uv run python -m unittest tests.test_client tests.test_formatter tests.test_forward tests.test_release_guard tests.test_workflow_config -v
       - name: Check synchronized versions
         run: |
           set -euo pipefail

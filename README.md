@@ -20,6 +20,7 @@
 - 最新 Codex 重置：`GET /api/v1/codex-resets`，按来源区分额度重置、发重置卡或形式未明确，展示适用范围、预计生效时间和当前状态，附北京时间、中文译文和原帖
 - 实验性重置监控：每 5 分钟检查新增或实质更新，管理员在目标会话开启
 - 实验性每日推送：管理员在目标会话中执行 `push on` 后启用
+- OneBot 合并转发：可选将查询、每日推送和重置通知按有序节点发送，仅适配 `aiocqhttp`
 
 插件界面仅承诺本 README 列出的精选动态和关键词搜索功能；其他底层参数按公开接口合同校验，但不作为额外浏览界面承诺。
 
@@ -56,6 +57,12 @@
 
 主动通知需要适配器支持 AstrBot 的 `send_message`。**QQ 官方 API 适配器不支持此主动发送接口**；该平台可使用 `/aihot reset` 查询。功能默认关闭，安装或重载插件不会自动为未订阅的会话开启通知。
 
+## OneBot 合并转发
+
+将 `merge_forward_enable` 设为 `true` 后，插件会在 `aiocqhttp`（OneBot v11）中把查询结果、每日推送和重置通知拆成有序合并转发节点；帮助、参数错误和管理操作结果仍使用普通文字。其他平台或缺少机器人自身 ID 时保持普通文字。
+
+节点发送者使用机器人自身 ID，名称为 `AI HOT`。主动推送会保存该 ID 和平台类型；旧版本已开启的订阅如缺少这些信息，请在原目标会话重新执行一次 `push on` 或 `resetwatch on`，不会因此重复推送未变化的重置历史。主动合并转发失败或未被平台接受时会尝试普通文字投递；被动查询只按平台类型选择转发，不承诺协议端发送失败后的二次补发。
+
 ## 输出示例
 
 ```text
@@ -84,6 +91,7 @@ git clone https://github.com/wcqqq1214/astrbot_plugin_aihot
 ## 配置
 
 - `items_show_limit`：动态单条回复最多展示条数（默认 10）
+- `merge_forward_enable`：是否在 OneBot v11 使用合并转发（默认 `false`，其他平台保持普通文字）
 - `push_enable`：是否启用每日推送（默认 `false`；必须同时存在目标会话）
 - `push_time`：每日推送时间 `HH:MM`（默认 `08:00`）
 - `push_timezone`：IANA 时区（默认 `Asia/Shanghai`）
@@ -92,8 +100,8 @@ git clone https://github.com/wcqqq1214/astrbot_plugin_aihot
 ## 数据流与隐私
 
 - 查询词 `q` 会发送到 `https://aihot.news/api/v1/items`；仅发送本次命令所需参数。
-- `push on` 保存当前会话的 `unified_msg_origin`，用于之后主动投递；只保留一个目标，`push off` 会删除它。
-- `resetwatch on` 通过 AstrBot 插件 KV 存储在 `data` 下保存目标会话和当前快照的事件 ID/内容哈希；不持久化原帖或完整 API 响应。`resetwatch off` 删除这些状态。
+- `push on` 保存当前会话的 `unified_msg_origin`，用于之后主动投递；只保留一个目标，`push off` 会删除它。OneBot 订阅还会保存平台类型和机器人自身 ID，供合并转发节点使用。
+- `resetwatch on` 通过 AstrBot 插件 KV 存储在 `data` 下保存目标会话和当前快照的事件 ID/内容哈希；OneBot 订阅还会保存平台类型和机器人自身 ID；不持久化原帖或完整 API 响应。`resetwatch off` 删除这些状态。
 - HTTP 响应和 ETag 只保存在插件进程内的有界内存缓存；不会上传聊天历史。
 - 插件不要求、不保存 AI HOT API Key，也不会把聊天内容作为搜索词以外的数据上传。
 - 日志可能记录请求错误和推送目标，部署者应按自己的日志保留策略管理日志。
