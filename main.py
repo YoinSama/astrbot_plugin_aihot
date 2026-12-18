@@ -288,6 +288,10 @@ class AihotPlugin(Star):
         )
 
     async def _send_reset_notification(self, target: str, text: str) -> bool:
+        if self._merge_forward_enabled() and self._reset_forward_meta is None:
+            self._reset_forward_meta = await self._recover_forward_meta(
+                RESET_FORWARD_META_KV, target
+            )
         return await self._send_content(target, text, self._reset_forward_meta)
 
     @staticmethod
@@ -319,6 +323,55 @@ class AihotPlugin(Star):
         else:
             await self.put_kv_data(key, value)
 
+    async def _recover_forward_meta(
+        self, key: str, target: str
+    ) -> dict[str, str] | None:
+        """Resolve and persist the OneBot identity for an existing subscription."""
+
+        meta = await self._resolve_onebot_identity(target)
+        if meta is None:
+            return None
+        try:
+            await self._store_forward_meta(key, meta)
+        except Exception as exc:  # noqa: BLE001 - delivery can still use the identity
+            self.logger.warning(
+                "AI HOT could not persist OneBot forward identity: %s", exc
+            )
+        return meta
+
+    async def _resolve_onebot_identity(self, target: str) -> dict[str, str] | None:
+        """Query the OneBot login info for the platform that owns target."""
+
+        platform_id = str(target).split(":", 1)[0].strip()
+        get_platform_inst = getattr(self.context, "get_platform_inst", None)
+        if not platform_id or not callable(get_platform_inst):
+            return None
+        platform = get_platform_inst(platform_id)
+        meta_fn = getattr(platform, "meta", None)
+        platform_meta = meta_fn() if callable(meta_fn) else None
+        if getattr(platform_meta, "name", None) != "aiocqhttp":
+            return None
+        bot = getattr(platform, "bot", None)
+        call_action = getattr(bot, "call_action", None)
+        if not callable(call_action):
+            return None
+        try:
+            result = call_action("get_login_info")
+            if inspect.isawaitable(result):
+                result = await result
+        except Exception as exc:  # noqa: BLE001 - delivery falls back to text
+            self.logger.warning(
+                "AI HOT could not resolve OneBot identity for %s: %s", target, exc
+            )
+            return None
+        if not isinstance(result, dict):
+            return None
+        data = result.get("data") if isinstance(result.get("data"), dict) else result
+        self_id = str(data.get("user_id") or "").strip()
+        if not self_id:
+            return None
+        return {"platform": "aiocqhttp", "self_id": self_id}
+
     def _merge_forward_enabled(self) -> bool:
         return self.config.get("merge_forward_enable", False) is True
 
@@ -330,6 +383,12 @@ class AihotPlugin(Star):
         plain_chain = MessageChain().message(text)
         outgoing = plain_chain
         meta = self._valid_forward_meta(forward_meta)
+        if self._merge_forward_enabled() and meta is None:
+            self.logger.warning(
+                "AI HOT merged forward is enabled but no OneBot identity is "
+                "available for %s; sending plain text.",
+                target,
+            )
         if self._merge_forward_enabled() and meta:
             try:
                 outgoing = MessageChain(
@@ -442,6 +501,10 @@ class AihotPlugin(Star):
         if chain is None:
             self.logger.warning("AI HOT push: nothing to send, skipped.")
             return
+        if self._merge_forward_enabled() and self._push_forward_meta is None:
+            self._push_forward_meta = await self._recover_forward_meta(
+                PUSH_FORWARD_META_KV, target
+            )
         try:
             await self._send_content(
                 target, chain.get_plain_text(), self._push_forward_meta

@@ -273,6 +273,68 @@ class OneBotForwardBehaviorTests(unittest.IsolatedAsyncioTestCase):
             {"platform": "aiocqhttp", "self_id": "10001"},
         )
 
+    async def test_push_recovers_missing_onebot_identity(self) -> None:
+        stored = {}
+        calls = []
+
+        async def save(key, value):
+            stored[key] = value
+
+        async def delete(key):
+            stored.pop(key, None)
+
+        class Bot:
+            async def call_action(_self, action):
+                calls.append(action)
+                return {"user_id": 10001, "nickname": "AI HOT"}
+
+        platform = self.SimpleNamespace(
+            meta=lambda: self.SimpleNamespace(name="aiocqhttp", id="730361750"),
+            bot=Bot(),
+        )
+        self.plugin.context.get_platform_inst = lambda platform_id: (
+            platform if platform_id == "730361750" else None
+        )
+        self.plugin.put_kv_data = save
+        self.plugin.delete_kv_data = delete
+        self.plugin._build_push_message = self.AsyncMock(
+            return_value=self.SimpleNamespace(get_plain_text=lambda: "daily text")
+        )
+
+        await self.plugin._run_push("730361750:GroupMessage:712058282")
+
+        self.assertEqual(calls, ["get_login_info"])
+        self.assertEqual(
+            stored["aihot_push_forward_meta"],
+            {"platform": "aiocqhttp", "self_id": "10001"},
+        )
+        self.assertEqual(len(self.sent), 1)
+        self.assertIsInstance(self.sent[0][1].chain[0], self.Nodes)
+        self.assertEqual(self.sent[0][1].chain[0].nodes[0].uin, "10001")
+
+        await self.plugin._run_push("730361750:GroupMessage:712058282")
+        self.assertEqual(calls, ["get_login_info"])
+        self.assertEqual(len(self.sent), 2)
+        self.assertIsInstance(self.sent[1][1].chain[0], self.Nodes)
+
+    async def test_push_without_platform_identity_falls_back_to_plain(self) -> None:
+        stored = {}
+
+        async def save(key, value):
+            stored[key] = value
+
+        self.plugin.put_kv_data = save
+        self.plugin.context.get_platform_inst = lambda platform_id: None
+        self.plugin._build_push_message = self.AsyncMock(
+            return_value=self.SimpleNamespace(get_plain_text=lambda: "daily text")
+        )
+
+        await self.plugin._run_push("missing:GroupMessage:712058282")
+
+        self.assertEqual(len(self.sent), 1)
+        self.assertEqual(self.sent[0][1].get_plain_text(), "daily text")
+        self.assertNotIn("aihot_push_forward_meta", stored)
+
 
 @unittest.skipUnless(ASTRBOT_AVAILABLE, "AstrBot is supplied by the host process")
 class ResetMonitorBehaviorTests(unittest.IsolatedAsyncioTestCase):
